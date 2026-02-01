@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Jeu Canvas - Mouvement, Friction, Ennemis</title>
+  <style>
+    :root { --bg:#0b0b10; --panel:#0f1720; --text:#dfe7ff; --muted:#9aa7c7; }
+    html,body { height:100%; margin:0; font-family:Inter,system-ui,Segoe UI,Roboto,"Helvetica Neue",Arial; background:var(--bg); color:var(--text); }
+    .wrap { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; box-sizing:border-box; }
+    #container { width:880px; display:flex; gap:18px; align-items:flex-start; }
+    canvas { background:linear-gradient(180deg,#02030a 0%, #08121a 100%); border:4px solid #0d1a26; display:block; image-rendering: pixelated; }
+    #ui { width:220px; padding:12px; background:linear-gradient(180deg,var(--panel), #071027); border-radius:8px; box-shadow: 0 6px 18px rgba(0,0,0,0.6); }
+    h1 { margin:4px 0 8px; font-size:18px; color:var(--text); }
+    p { margin:6px 0; color:var(--muted); font-size:13px; line-height:1.3; }
+    .kbd { background:#051021; border:1px solid #102238; padding:6px 8px; border-radius:6px; font-weight:600; color:#8fb8ff; display:inline-block; margin-right:6px; }
+    .stat { font-size:14px; margin-top:8px; }
+    footer { margin-top:12px; color:var(--muted); font-size:12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="container">
+      <canvas id="game" width="800" height="600"></canvas>
+
+      <div id="ui">
+        <h1>Canvas Game — Déplacement & Ennemis</h1>
+        <p>Utilise <span class="kbd">W A S D</span> ou les <span class="kbd">flèches</span> pour te déplacer. Le mouvement est lissé avec inertie et normalisé en diagonale.</p>
+        <p>Clique gauche pour tirer. Les ennemis apparaissent et te poursuivent. Tu as une courte invulnérabilité après une collision.</p>
+
+        <div class="stat"><strong>Santé:</strong> <span id="health">3</span></div>
+        <div class="stat"><strong>Score:</strong> <span id="score">0</span></div>
+        <div class="stat"><strong>Ennemis actifs:</strong> <span id="enemiesCount">0</span></div>
+
+        <footer>
+          Appuie sur <span class="kbd">R</span> pour recommencer après un Game Over.<br/>
+          Démo auto-contenue — aucun asset requis.
+        </footer>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  // === Setup canvas & context
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // UI elements
+  const healthEl = document.getElementById('health');
+  const scoreEl = document.getElementById('score');
+  const enemiesCountEl = document.getElementById('enemiesCount');
+
+  // === Input handling
+  const keys = {};
+  let mouse = { x: 0, y: 0, down: false };
+
+  window.addEventListener('keydown', e => {
+    keys[e.key.toLowerCase()] = true;
+    // prevent scrolling with arrows / space
+    if ("arrowup arrowdown arrowleft arrowright ".split(' ').includes(e.key.toLowerCase())) {
+      e.preventDefault();
+    }
+  }, { passive: false });
+
+  window.addEventListener('keyup', e => {
+    keys[e.key.toLowerCase()] = false;
+  });
+
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+    mouse.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button === 0) mouse.down = true;
+  });
+  window.addEventListener('mouseup', (e) => {
+    if (e.button === 0) mouse.down = false;
+  });
+
+  // === Game objects
+  const player = {
+    x: canvas.width/2,
+    y: canvas.height/2,
+    size: 30,
+    color: '#00ffd5',
+    vx: 0,
+    vy: 0,
+    accel: 1600,      // pixels / s^2
+    maxSpeed: 320,    // pixels / s
+    friction: 8.0,    // higher = stops faster
+    health: 3,
+    invulnerable: 0,
+    invulDuration: 1.0, // seconds
+    alive: true
+  };
+
+  const bullets = []; // {x,y,vx,vy,size,life}
+  const enemies = []; // {x,y,size,speed,color}
+
+  let score = 0;
+  let spawnTimer = 0;
+  const spawnInterval = 1.2; // seconds between spawns
+  let lastTimestamp = 0;
+
+  // Utility
+  function rand(min, max) { return Math.random() * (max - min) + min; }
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+  // Spawn enemy at a random edge
+  function spawnEnemy() {
+    // choose edge: 0=left,1=top,2=right,3=bottom
+    const edge = Math.floor(rand(0,4));
+    let x, y;
+    const margin = 20;
+    if (edge === 0) { x = -margin; y = rand(-margin, canvas.height + margin); }
+    if (edge === 1) { x = rand(-margin, canvas.width + margin); y = -margin; }
+    if (edge === 2) { x = canvas.width + margin; y = rand(-margin, canvas.height + margin); }
+    if (edge === 3) { x = rand(-margin, canvas.width + margin); y = canvas.height + margin; }
+
+    const size = rand(18, 32);
+    const speed = rand(50, 130);
+    const color = `hsl(${rand(0,360)} 75% 55%)`;
+    enemies.push({ x, y, size, speed, color });
+  }
+
+  // Player shooting
+  const bulletSpeed = 600;
+  const bulletLife = 1.6; // seconds
+  const fireCooldown = 0.14;
+  let fireTimer = 0;
+
+  function fireBullet(targetX, targetY) {
+    const dx = targetX - player.x;
+    const dy = targetY - player.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const vx = (dx / dist) * bulletSpeed;
+    const vy = (dy / dist) * bulletSpeed;
+    bullets.push({ x: player.x, y: player.y, vx, vy, size: 6, life: bulletLife });
+  }
+
+  // Game reset
+  function resetGame() {
+    player.x = canvas.width/2;
+    player.y = canvas.height/2;
+    player.vx = player.vy = 0;
+    player.health = 3;
+    player.invulnerable = 0;
+    player.alive = true;
+    bullets.length = 0;
+    enemies.length = 0;
+    score = 0;
+    spawnTimer = 0;
+    fireTimer = 0;
+    updateUI();
+  }
+
+  function updateUI() {
+    healthEl.textContent = player.health;
+    scoreEl.textContent = Math.floor(score);
+    enemiesCountEl.textContent = enemies.length;
+  }
+
+  // Main update: pass dt in seconds
+  function update(dt) {
+    if (!player.alive) return;
+
+    // Input direction
+    let dirX = 0, dirY = 0;
+    if (keys['w'] || keys['arrowup']) dirY -= 1;
+    if (keys['s'] || keys['arrowdown']) dirY += 1;
+    if (keys['a'] || keys['arrowleft']) dirX -= 1;
+    if (keys['d'] || keys['arrowright']) dirX += 1;
+
+    // Normalize diagonal so speed remains constant
+    let inputActive = false;
+    if (dirX !== 0 || dirY !== 0) {
+      const len = Math.hypot(dirX, dirY) || 1;
+      dirX /= len;
+      dirY /= len;
+      inputActive = true;
+    }
+
+    // Apply acceleration from input
+    if (inputActive) {
+      player.vx += dirX * player.accel * dt;
+      player.vy += dirY * player.accel * dt;
+    }
+
+    // Apply damping / friction to slow player when no input
+    const damping = Math.exp(-player.friction * dt); // smooth exponential damping
+    if (!inputActive) {
+      player.vx *= damping;
+      player.vy *= damping;
+      // snap very small values to zero
+      if (Math.abs(player.vx) < 0.5) player.vx = 0;
+      if (Math.abs(player.vy) < 0.5) player.vy = 0;
+    }
+
+    // Clamp max speed
+    const spd = Math.hypot(player.vx, player.vy);
+    if (spd > player.maxSpeed) {
+      player.vx = (player.vx / spd) * player.maxSpeed;
+      player.vy = (player.vy / spd) * player.maxSpeed;
+    }
+
+    // Move player
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+
+    // Keep inside canvas
+    const half = player.size / 2;
+    player.x = clamp(player.x, half, canvas.width - half);
+    player.y = clamp(player.y, half, canvas.height - half);
+
+    // Fire handling
+    fireTimer -= dt;
+    if (mouse.down && fireTimer <= 0) {
+      fireBullet(mouse.x, mouse.y);
+      fireTimer = fireCooldown;
+    }
+
+    // Update bullets
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.life -= dt;
+      if (b.life <= 0 || b.x < -20 || b.y < -20 || b.x > canvas.width + 20 || b.y > canvas.height + 20) {
+        bullets.splice(i, 1);
+      }
+    }
+
+    // Spawn enemies over time
+    spawnTimer += dt;
+    if (spawnTimer >= spawnInterval) {
+      spawnTimer -= spawnInterval;
+      spawnEnemy();
+    }
+
+    // Update enemies
+    for (let i = enemies.length - 1; i >= 0; i--) {
+      const e = enemies[i];
+      // Move toward player (simple chasing behavior)
+      const dx = player.x - e.x;
+      const dy = player.y - e.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      e.x += (dx / dist) * e.speed * dt;
+      e.y += (dy / dist) * e.speed * dt;
+
+      // Check collision with bullets
+      let killed = false;
+      for (let j = bullets.length - 1; j >= 0; j--) {
+        const b = bullets[j];
+        const dd = Math.hypot(b.x - e.x, b.y - e.y);
+        if (dd < (b.size/2 + e.size/2)) {
+          // destroy both
+          bullets.splice(j, 1);
+          enemies.splice(i, 1);
+          score += 10;
+          killed = true;
+          break;
+        }
+      }
+      if (killed) continue;
+
+      // Check collision with player
+      const pd = Math.hypot(player.x - e.x, player.y - e.y);
+      if (pd < (player.size/2 + e.size/2)) {
+        if (player.invulnerable <= 0) {
+          player.health -= 1;
+          player.invulnerable = player.invulDuration;
+          // small knockback
+          const kx = (player.x - e.x) / (pd || 1);
+          const ky = (player.y - e.y) / (pd || 1);
+          player.vx += kx * 220;
+          player.vy += ky * 220;
+          if (player.health <= 0) {
+            player.alive = false;
+          }
+        }
+        // optionally remove enemy on hit:
+        enemies.splice(i, 1);
+      }
+    }
+
+    // Update invulnerability timer
+    if (player.invulnerable > 0) player.invulnerable -= dt;
+
+    // Score increases slowly over time (survival)
+    score += dt * 2;
+
+    updateUI();
+  }
+
+  // Draw everything
+  function draw() {
+    // clear
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    // Background subtle grid
+    ctx.save();
+    ctx.globalAlpha = 0.06;
+    ctx.fillStyle = '#ffffff';
+    for (let x = 0; x < canvas.width; x += 40) {
+      ctx.fillRect(x, 0, 1, canvas.height);
+    }
+    for (let y = 0; y < canvas.height; y += 40) {
+      ctx.fillRect(0, y, canvas.width, 1);
+    }
+    ctx.restore();
+
+    // Draw bullets
+    for (const b of bullets) {
+      ctx.fillStyle = '#ffd76b';
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.size/2, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // Draw enemies
+    for (const e of enemies) {
+      ctx.fillStyle = e.color;
+      ctx.beginPath();
+      ctx.moveTo(e.x, e.y - e.size/2);
+      // draw spiky circle (triangle fan) for style
+      const spikes = 8;
+      for (let i = 0; i < spikes; i++) {
+        const a1 = (i / spikes) * Math.PI * 2;
+        const r = (i % 2 === 0) ? e.size/2 : e.size/2 * 0.6;
+        ctx.lineTo(e.x + Math.cos(a1) * r, e.y + Math.sin(a1) * r);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Draw player (with flashing when invulnerable)
+    ctx.save();
+    if (player.invulnerable > 0) {
+      const alpha = 0.4 + 0.6 * Math.abs(Math.sin(Date.now() / 80));
+      ctx.globalAlpha = alpha;
+    }
+    ctx.fillStyle = player.color;
+    ctx.fillRect(player.x - player.size/2, player.y - player.size/2, player.size, player.size);
+    ctx.restore();
+
+    // HUD overlay text on canvas (center)
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.fillRect(8, 8, 220, 68);
+    ctx.fillStyle = '#cfe9ff';
+    ctx.font = '14px sans-serif';
+    ctx.fillText('Santé: ' + player.health, 16, 28);
+    ctx.fillText('Score: ' + Math.floor(score), 16, 48);
+    ctx.fillText('Ennemis: ' + enemies.length, 16, 68);
+
+    // Game over
+    if (!player.alive) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#ffdddd';
+      ctx.textAlign = 'center';
+      ctx.font = '48px sans-serif';
+      ctx.fillText('GAME OVER', canvas.width/2, canvas.height/2 - 16);
+      ctx.font = '18px sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('Appuie sur R pour recommencer', canvas.width/2, canvas.height/2 + 24);
+      ctx.textAlign = 'start';
+    }
+  }
+
+  // Main loop using requestAnimationFrame with delta-time
+  function loop(ts) {
+    if (!lastTimestamp) lastTimestamp = ts;
+    const dt = Math.min(0.05, (ts - lastTimestamp) / 1000); // cap dt to 50ms to avoid huge jumps
+    lastTimestamp = ts;
+
+    update(dt);
+    draw();
+
+    requestAnimationFrame(loop);
+  }
+
+  // Restart key
+  window.addEventListener('keydown', (e) => {
+    if (e.key.toLowerCase() === 'r') {
+      resetGame();
+    }
+  });
+
+  // Start
+  resetGame();
+  requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
